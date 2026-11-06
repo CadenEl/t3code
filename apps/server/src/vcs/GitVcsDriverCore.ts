@@ -5122,6 +5122,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     branch: string | null,
     explicitBaseRef?: string,
+    headRef = "HEAD",
   ) {
     const base =
       explicitBaseRef !== undefined
@@ -5137,9 +5138,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               allowRemoteOfCurrent: true,
             }).pipe(Effect.orElseSucceed(() => null))
           : null;
-    if (base === null) return { baseRef: null, mergeBase: "HEAD" };
+    if (base === null) return { baseRef: null, mergeBase: headRef };
     const { baseRef, comparisonRef } = base;
-    const args = ["merge-base", "--end-of-options", comparisonRef, "HEAD"];
+    const args = ["merge-base", "--end-of-options", comparisonRef, headRef];
     const result = yield* executeGit("GitVcsDriver.resolveReviewMergeBase", cwd, args, {
       allowNonZeroExit: true,
     });
@@ -5466,6 +5467,8 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       input.cwd,
       input.baseRef ?? null,
       input.sourceKind ?? null,
+      input.branchMode ?? null,
+      input.headRef ?? null,
       input.ignoreWhitespace === true,
       input.metadataOnly === true,
     ]);
@@ -5593,14 +5596,46 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       };
     }
 
+    const committedBranch = input.branchMode === "committed";
     const dirtyRef = sourceKind === "branch-range" ? null : "HEAD";
+    // A committed branch range reads commits only, so it never needs untracked files.
+    const committedRange = committedBranch && dirtyRef === null;
+    const partial = input.trackedOnly === true && !committedRange;
+    const head =
+      !committedBranch || sourceKind === "working-tree"
+        ? null
+        : yield* executeGit(
+            "GitVcsDriver.getReviewDiffPreview.head",
+            cwd,
+            [
+              "rev-parse",
+              "--verify",
+              "--quiet",
+              "--end-of-options",
+              input.headRef ? `${input.headRef}^{commit}` : "HEAD",
+            ],
+            { allowNonZeroExit: true },
+          );
+    if (
+      head &&
+      head.exitCode !== 0 &&
+      (input.headRef !== undefined || !(head.exitCode === 1 && head.stderr.trim() === ""))
+    ) {
+      return yield* reviewCommitError(cwd, "Could not resolve the current branch commit.");
+    }
+    const headRef = head?.exitCode === 0 ? head.stdout.trim() : null;
     const review =
       tracked?.review ??
-      (sourceKind === "working-tree"
+      (sourceKind === "working-tree" || (committedBranch && headRef === null)
         ? { baseRef: input.baseRef ?? null, mergeBase: null }
         : previewMergeBase !== undefined
           ? { baseRef: input.baseRef ?? null, mergeBase: previewMergeBase }
-          : yield* resolveReviewMergeBase(cwd, repository.currentBranch, input.baseRef));
+          : yield* resolveReviewMergeBase(
+              cwd,
+              repository.currentBranch,
+              input.baseRef,
+              headRef ?? "HEAD",
+            ));
 
     const diffArgs = [
       ...REVIEW_DIFF_ARGS,
@@ -5609,12 +5644,13 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     const readStats = Effect.fn("GitVcsDriver.getReviewDiffPreview.stat")(function* (
       ref: string,
       env?: NodeJS.ProcessEnv,
+      targetRef?: string,
     ) {
       const args = [...diffArgs, "--raw", "--numstat", "-z"];
       const result = yield* executeGit(
         "GitVcsDriver.getReviewDiffPreview.stat",
         cwd,
-        [...args, ref, "--", ...pathArgs],
+        [...args, ref, ...(targetRef ? [targetRef] : []), "--", ...pathArgs],
         { allowNonZeroExit: true, maxOutputBytes: REVIEW_METADATA_MAX_OUTPUT_BYTES, env },
       );
       if (result.exitCode === 0) return { ref, files: parseReviewNumstat(result.stdout) };
@@ -5639,7 +5675,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     // A file the preview did not list as new is stat-ed against the real index first. `git diff`
     // lists an indexed path as anything but deleted, and `ls-files --others` never lists one.
     const indexedRef =
-      input.file && !input.trackedOnly && input.file.changeType && input.file.changeType !== "new"
+      input.file &&
+      !input.trackedOnly &&
+      !committedRange &&
+      input.file.changeType &&
+      input.file.changeType !== "new"
         ? (dirtyRef ?? review.mergeBase)
         : null;
     const indexedStat = indexedRef === null ? undefined : yield* readStats(indexedRef);
@@ -5654,26 +5694,30 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       ref: string | null,
       env?: NodeJS.ProcessEnv,
       metadataOnly = false,
+      targetRef?: string,
     ) {
       if (ref === null) return { stdout: "", stdoutTruncated: false, files: [] };
       const stat =
-        env === undefined && ref === indexedRef && indexedStat !== undefined
+        env === undefined &&
+        targetRef === undefined &&
+        ref === indexedRef &&
+        indexedStat !== undefined
           ? indexedStat
-          : yield* readStats(ref, env);
+          : yield* readStats(ref, env, targetRef);
       if (metadataOnly || stat.files.length === 0) {
         return { stdout: "", stdoutTruncated: false, files: stat.files };
       }
       const patch = yield* executeGit(
         "GitVcsDriver.getReviewDiffPreview.patch",
         cwd,
-        [...diffArgs, "--patch", stat.ref, "--", ...pathArgs],
+        [...diffArgs, "--patch", stat.ref, ...(targetRef ? [targetRef] : []), "--", ...pathArgs],
         { maxOutputBytes: patchLimit, appendTruncationMarker: true, env },
       );
       return { ...patch, files: stat.files };
     });
     const [dirtyTrackedResult, baseResult] = yield* Effect.gen(function* () {
       const untracked =
-        input.trackedOnly || indexed
+        input.trackedOnly || indexed || committedRange
           ? { env: undefined, omitted: false }
           : yield* prepareUntrackedReviewIndex(cwd, pathArgs, input.file?.path);
       // Untracked files left out make the file list partial, so the bounded patch is sent instead.
@@ -5682,26 +5726,34 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       if (tracked !== undefined && complete && untracked.env === undefined) {
         return [tracked.dirty, tracked.base] as const;
       }
-      const metadataOnly = input.metadataOnly === true && !input.file && complete;
+      const metadataOnly = input.metadataOnly === true && !input.file;
       const [dirty, base] =
-        review.mergeBase === dirtyRef
-          ? yield* readTrackedDiff(dirtyRef, untracked?.env, metadataOnly).pipe(
+        !committedBranch && review.mergeBase === dirtyRef
+          ? yield* readTrackedDiff(dirtyRef, untracked?.env, metadataOnly && complete).pipe(
               Effect.map((result) => [result, result] as const),
             )
           : yield* Effect.all(
               [
-                readTrackedDiff(dirtyRef, untracked?.env, metadataOnly),
-                readTrackedDiff(review.mergeBase, untracked?.env, metadataOnly),
+                readTrackedDiff(dirtyRef, untracked?.env, metadataOnly && complete),
+                readTrackedDiff(
+                  review.mergeBase,
+                  committedBranch ? undefined : untracked?.env,
+                  metadataOnly && (committedBranch || complete),
+                  headRef ?? undefined,
+                ),
               ],
               { concurrency: 2 },
             );
       if (complete) return [dirty, base] as const;
       const incomplete = (ref: string | null, result: typeof dirty) =>
         ref === null ? result : { ...result, files: undefined, stdoutTruncated: true };
-      return [incomplete(dirtyRef, dirty), incomplete(review.mergeBase, base)] as const;
+      return [
+        incomplete(dirtyRef, dirty),
+        committedBranch ? base : incomplete(review.mergeBase, base),
+      ] as const;
     }).pipe(Effect.scoped);
     let completionToken: string | undefined;
-    if (input.trackedOnly && reusesTracked && dirtyTrackedResult.files && baseResult.files) {
+    if (partial && reusesTracked && dirtyTrackedResult.files && baseResult.files) {
       completionToken = yield* random.uuidV4();
       trackedReviewPreviews.set(completionToken, {
         key: trackedReviewPreviewKey(input),
@@ -5745,8 +5797,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         kind: "branch-range",
         title: review.baseRef ? `Changes vs ${review.baseRef}` : "Changes",
         baseRef: review.baseRef,
-        headRef: repository.currentBranch ?? "HEAD",
+        headRef: committedBranch ? headRef : (repository.currentBranch ?? "HEAD"),
         ...(review.mergeBase === null ? {} : { mergeBase: review.mergeBase }),
+        ...(committedBranch ? { branchMode: "committed" as const } : {}),
         diff: baseDiff,
         ...(baseFiles === undefined ? {} : { files: baseFiles }),
         diffHash: baseDiffHash,
@@ -5763,7 +5816,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       sources: input.sourceKind
         ? sources.filter((source) => source.kind === input.sourceKind)
         : sources,
-      ...(input.trackedOnly ? { incomplete: true } : {}),
+      ...(partial ? { incomplete: true } : {}),
       ...(completionToken === undefined ? {} : { completionToken }),
     };
   });
@@ -5945,10 +5998,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       );
       return { oldContents, newContents };
     }
+    const committedBranch = input.sourceKind === "branch-range" && input.branchMode === "committed";
+    if (committedBranch && !input.headRef) {
+      return yield* reviewDiffFileError(input, "Selected branch commit is no longer available.");
+    }
+    const headRevision =
+      committedBranch && input.headRef
+        ? (yield* resolveCommit({ cwd: input.cwd, revision: input.headRef })).commitSha
+        : "HEAD";
     const oldRevision =
       input.sourceKind === "working-tree"
         ? (input.baseRef ?? "HEAD")
-        : (yield* resolveReviewMergeBase(input.cwd, null, input.baseRef ?? undefined)).mergeBase;
+        : (yield* resolveReviewMergeBase(input.cwd, null, input.baseRef ?? undefined, headRevision))
+            .mergeBase;
     const [oldContents, newContents] = yield* Effect.all(
       [
         input.changeType === "new"
@@ -5956,7 +6018,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           : readReviewFileAtRevision(input, oldRevision, input.oldPath),
         input.changeType === "deleted"
           ? Effect.succeed("")
-          : readWorkingTreeReviewFile(input, repositoryRoot),
+          : committedBranch
+            ? readReviewFileAtRevision(input, headRevision, input.newPath)
+            : readWorkingTreeReviewFile(input, repositoryRoot),
       ],
       { concurrency: 2 },
     );

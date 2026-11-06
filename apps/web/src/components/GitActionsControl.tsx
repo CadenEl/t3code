@@ -59,6 +59,7 @@ import {
   type GitQuickAction,
   type DefaultBranchConfirmableAction,
   requiresDefaultBranchConfirmation,
+  resolveChangesPullRequest,
   resolveChangesTotals,
   resolveDefaultBranchActionDialogCopy,
   resolveFeatureBranchUnavailableReason,
@@ -137,6 +138,8 @@ import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import { formatDiffCount } from "@t3tools/client-runtime/diff-count";
 import { ChangeBreakdownGrid } from "./pullRequest/ChangeBreakdownGrid";
 import { useOpenLink } from "~/browser/useOpenLink";
+import { pullRequestEnvironment } from "~/state/pullRequests";
+import { useRightPanelStore } from "~/rightPanelStore";
 
 /** The folder a Git actions control acts on: a thread's own folder or a tracked repository. */
 export interface GitActionsTarget {
@@ -157,7 +160,7 @@ interface GitActionsViewProps {
   compact?: boolean;
   showActions?: boolean;
   showChanges?: boolean;
-  onOpenChanges?: () => void;
+  onOpenChanges?: (scope: "branch" | "unstaged") => void;
   workspaceMutationId?: string | null;
 }
 
@@ -173,6 +176,8 @@ interface GitActionsControlProps extends GitActionsViewProps {
   quietUntilWork?: boolean;
   /** The ref the Changes row compares against, when the viewer picked one. */
   changesBaseRef?: string | null;
+  /** Lets the Changes row open the checked-out branch's pull request. */
+  changesProjectId?: ProjectId | null;
 }
 
 interface ThreadGitActionsControlProps extends GitActionsViewProps {
@@ -1001,6 +1006,7 @@ function CheckoutGitActionsControl({
   branchFollower,
   quietUntilWork = false,
   changesBaseRef = null,
+  changesProjectId = null,
   compact = false,
   showActions = true,
   showChanges = true,
@@ -1059,10 +1065,28 @@ function CheckoutGitActionsControl({
   const isRepo = gitStatus?.isRepo ?? true;
   const hasPrimaryRemote = gitStatus?.hasPrimaryRemote ?? false;
   const gitStatusForActions = gitStatus;
-  const ignoreWhitespaceSetting = useClientSettings((settings) => settings.diffIgnoreWhitespace);
+  const changesSettings = useClientSettings((settings) => ({
+    comparison: settings.changesComparison,
+    ignoreWhitespace: settings.diffIgnoreWhitespace,
+  }));
   const ignoreWhitespace =
-    useDiffPanelSessionStore((state) => state.ignoreWhitespace) ?? ignoreWhitespaceSetting;
+    useDiffPanelSessionStore((state) => state.ignoreWhitespace) ?? changesSettings.ignoreWhitespace;
   const { canReadFiles } = useFilesystemReadAccess(activeEnvironmentId, messages);
+  const committedComparison = changesSettings.comparison === "committed";
+  const changesPullRequest = committedComparison
+    ? resolveChangesPullRequest(gitStatus, changesProjectId)
+    : null;
+  const changesPullRequestQuery = useEnvironmentQuery(
+    showChanges && activeEnvironmentId && changesPullRequest
+      ? pullRequestEnvironment.detail({
+          environmentId: activeEnvironmentId,
+          input: { ...changesPullRequest, allowStale: false },
+        })
+      : null,
+  );
+  const currentPullRequest = changesPullRequestQuery.data;
+  const changesTarget =
+    currentPullRequest && currentPullRequest.state !== "open" ? null : changesPullRequest;
   // Same input and workspace revision as the Diff panel's branch query, so both read one
   // cached result. Status totals are this reader's own revision because edits, pulls and
   // resets outside a turn leave the mutation id as is.
@@ -1080,6 +1104,7 @@ function CheckoutGitActionsControl({
     showChanges &&
       isRepo &&
       canReadFiles &&
+      !changesTarget &&
       changesStatusRevision !== null &&
       activeEnvironmentId !== null &&
       gitCwd !== null
@@ -1091,6 +1116,7 @@ function CheckoutGitActionsControl({
               ...(changesBaseRef ? { baseRef: changesBaseRef } : {}),
               ignoreWhitespace,
               metadataOnly: true,
+              ...(committedComparison ? { branchMode: "committed" as const } : {}),
               sourceKind: "branch-range",
             },
           }),
@@ -1099,17 +1125,46 @@ function CheckoutGitActionsControl({
         )
       : null,
   );
-  const resolvedChangesTotals = resolveChangesTotals(
-    gitStatusForActions,
-    changesPreview.data?.sources.find((source) => source.kind === "branch-range"),
+  const changesSource = changesPreview.data?.sources.find(
+    (source) => source.kind === "branch-range",
   );
+  const resolvedChangesTotals = !committedComparison
+    ? resolveChangesTotals(gitStatusForActions, changesSource)
+    : changesTarget
+      ? currentPullRequest
+        ? {
+            insertions: currentPullRequest.additions,
+            deletions: currentPullRequest.deletions,
+            baseRef: currentPullRequest.baseBranch,
+            breakdown: null,
+          }
+        : null
+      : resolveChangesTotals(null, changesSource);
   const changesTotals = resolvedChangesTotals ?? { insertions: 0, deletions: 0 };
   const changesBreakdown = resolvedChangesTotals?.breakdown ?? null;
-  const changesBaseLabel = resolvedChangesTotals
-    ? resolvedChangesTotals.baseRef === null
-      ? gt("Uncommitted")
-      : gt("vs {ref}", { ref: resolvedChangesTotals.baseRef })
-    : null;
+  const changesBaseLabel = changesTarget
+    ? gt("{term, select, mr {MR} cr {change request} other {PR}} #{number}", {
+        term: changeRequestTermKind(changeRequestTerminology),
+        number: changesTarget.number,
+      })
+    : resolvedChangesTotals
+      ? resolvedChangesTotals.baseRef
+        ? gt("vs {ref}", { ref: resolvedChangesTotals.baseRef })
+        : committedComparison
+          ? null
+          : gt("Uncommitted")
+      : null;
+  const openCommittedChanges = () => {
+    if (changesTarget && activeThreadRef) {
+      useRightPanelStore.getState().openPullRequest(activeThreadRef, {
+        ...changesTarget,
+        ...(gitStatus?.pr ? { url: gitStatus.pr.url } : {}),
+        detailTab: "code",
+      });
+    } else {
+      onOpenChanges?.("branch");
+    }
+  };
 
   const [selectionBranch, setSelectionBranch] = useState(gitStatusForActions?.refName ?? null);
   // Status can announce the checkout before the commit action reports its outcome.
@@ -1168,7 +1223,8 @@ function CheckoutGitActionsControl({
     !gitStatusError &&
     quickAction.disabled &&
     !changesTotals.insertions &&
-    !changesTotals.deletions;
+    !changesTotals.deletions &&
+    (!committedComparison || (!gitStatus?.hasWorkingTreeChanges && changesTarget === null));
   const pendingDefaultBranchActionCopy = pendingDefaultBranchAction
     ? resolveDefaultBranchActionDialogCopy(
         {
@@ -1725,67 +1781,112 @@ function CheckoutGitActionsControl({
       )}
 
       {showChanges && isRepo && !quietEmptyDraft ? (
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <ThreadDetailsControl
-                type="button"
-                variant="ghost"
-                size="sm"
-                part="row"
-                disabled={!onOpenChanges}
-                onClick={onOpenChanges}
-              />
-            }
-          >
-            <FileDiffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
-            <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
-              <span className="shrink-0">
-                <T>Changes</T>
-              </span>
-              {changesBaseLabel ? (
-                <SharedTooltipTrigger
-                  render={
-                    <span className="pointer-events-auto min-w-0 truncate font-normal text-muted-foreground" />
-                  }
-                  label={changesBaseLabel}
-                  className="max-w-96 break-words"
-                >
-                  {changesBaseLabel}
-                </SharedTooltipTrigger>
+        <>
+          {[
+            {
+              kind: "changes",
+              label: gt("Changes"),
+              totals: committedComparison ? resolvedChangesTotals : changesTotals,
+              baseLabel: changesBaseLabel,
+              breakdown: changesBreakdown,
+              onClick: openCommittedChanges,
+            },
+            ...(committedComparison
+              ? [
+                  {
+                    kind: "uncommitted",
+                    label: gt("Uncommitted"),
+                    totals: null,
+                    baseLabel: null,
+                    breakdown: null,
+                    onClick: () => onOpenChanges?.("unstaged"),
+                  },
+                ]
+              : []),
+          ].map(({ kind, label, totals, baseLabel, breakdown, onClick }) => (
+            <Tooltip key={kind}>
+              <TooltipTrigger
+                render={
+                  <ThreadDetailsControl
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    part="row"
+                    disabled={!onOpenChanges}
+                    onClick={onClick}
+                  />
+                }
+              >
+                <FileDiffIcon className={THREAD_DETAILS_PANEL_ICON_CLASS} aria-hidden />
+                <span className="flex min-w-0 flex-1 items-baseline gap-1.5">
+                  <span className="shrink-0">{label}</span>
+                  {baseLabel ? (
+                    <SharedTooltipTrigger
+                      render={
+                        <span className="pointer-events-auto min-w-0 truncate font-normal text-muted-foreground" />
+                      }
+                      label={baseLabel}
+                      className="max-w-96 break-words"
+                    >
+                      {baseLabel}
+                    </SharedTooltipTrigger>
+                  ) : null}
+                  {kind === "uncommitted" ? (
+                    <span className="ml-auto text-xs text-muted-foreground">
+                      {gitStatus
+                        ? gitStatus.hasWorkingTreeChanges
+                          ? gt("View", { $context: "open uncommitted changes" })
+                          : gt("None", { $context: "no uncommitted changes" })
+                        : gitStatusQuery.isPending
+                          ? gt("Loading…")
+                          : gt("Unavailable")}
+                    </span>
+                  ) : totals ? (
+                    <span className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
+                      <span
+                        className={
+                          totals.insertions
+                            ? "text-diff-addition-foreground"
+                            : "text-muted-foreground"
+                        }
+                      >
+                        +{formatDiffCount(totals.insertions)}
+                      </span>
+                      <span
+                        className={
+                          totals.deletions
+                            ? "text-diff-deletion-foreground"
+                            : "text-muted-foreground"
+                        }
+                      >
+                        -{formatDiffCount(totals.deletions)}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="ml-auto text-xs text-muted-foreground">
+                      {changesTarget
+                        ? changesPullRequestQuery.isPending
+                          ? gt("Loading…")
+                          : gt("Unavailable")
+                        : changesPreview.isPending
+                          ? gt("Loading…")
+                          : gt("Unavailable")}
+                    </span>
+                  )}
+                </span>
+              </TooltipTrigger>
+              {breakdown && totals && (totals.insertions > 0 || totals.deletions > 0) ? (
+                // Base UI fixes the popup width on open; remeasure when the breakdown changes.
+                <TooltipPopup key={JSON.stringify(breakdown)} side="bottom">
+                  <ChangeBreakdownGrid
+                    breakdown={breakdown}
+                    total={{ additions: totals.insertions, deletions: totals.deletions }}
+                  />
+                </TooltipPopup>
               ) : null}
-              <span className="ml-auto flex shrink-0 items-baseline gap-2 ps-2 font-mono tabular-nums">
-                <span
-                  className={
-                    changesTotals.insertions
-                      ? "text-diff-addition-foreground"
-                      : "text-muted-foreground"
-                  }
-                >
-                  +{formatDiffCount(changesTotals.insertions)}
-                </span>
-                <span
-                  className={
-                    changesTotals.deletions
-                      ? "text-diff-deletion-foreground"
-                      : "text-muted-foreground"
-                  }
-                >
-                  -{formatDiffCount(changesTotals.deletions)}
-                </span>
-              </span>
-            </span>
-          </TooltipTrigger>
-          {changesBreakdown && (changesTotals.insertions > 0 || changesTotals.deletions > 0) ? (
-            // Base UI fixes the popup width on open; remeasure when the breakdown changes.
-            <TooltipPopup key={JSON.stringify(changesBreakdown)} side="bottom">
-              <ChangeBreakdownGrid
-                breakdown={changesBreakdown}
-                total={{ additions: changesTotals.insertions, deletions: changesTotals.deletions }}
-              />
-            </TooltipPopup>
-          ) : null}
-        </Tooltip>
+            </Tooltip>
+          ))}
+        </>
       ) : null}
 
       <Dialog
@@ -2193,6 +2294,7 @@ export default function ThreadGitActionsControl({
       }}
       quietUntilWork={draftId !== undefined || activeServerThreadShell?.latestRun === null}
       changesBaseRef={changesBaseRef}
+      changesProjectId={activeServerThread?.projectId ?? activeDraftThread?.projectId ?? null}
     />
   );
 }

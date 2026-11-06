@@ -216,6 +216,8 @@ const VcsStatusChangeRequest = Schema.Struct({
   url: Schema.String,
   baseRef: GitRefName,
   headRef: GitRefName,
+  /** Local ref matched by a checkout PR lookup; standalone summaries have no local ref. */
+  localRefName: Schema.optional(GitRefName),
   state: VcsStatusChangeRequestState,
   isDraft: Schema.optional(Schema.Boolean),
   updatedAt: Schema.optional(Schema.NullOr(Schema.String)),

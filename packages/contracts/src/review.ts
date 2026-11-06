@@ -8,6 +8,9 @@ const ReviewMergeBase = Schema.String.check(
   Schema.isPattern(/^(?:[0-9a-f]{40}|[0-9a-f]{64}|HEAD)$/),
 );
 
+export const ReviewBranchDiffMode = Schema.Literals(["committed"]);
+export type ReviewBranchDiffMode = typeof ReviewBranchDiffMode.Type;
+
 export const ReviewDiffChangeType = Schema.Literals([
   "change",
   "rename-pure",
@@ -20,6 +23,8 @@ export type ReviewDiffChangeType = typeof ReviewDiffChangeType.Type;
 export const ReviewDiffPreviewInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   baseRef: Schema.optional(GitRefName),
+  headRef: Schema.optionalKey(GitRefName),
+  branchMode: Schema.optionalKey(ReviewBranchDiffMode),
   // A branch-range file read reuses its preview's merge base instead of resolving it again.
   mergeBase: Schema.optionalKey(ReviewMergeBase),
   commitSha: Schema.optional(TrimmedNonEmptyString),
@@ -79,6 +84,7 @@ export type ReviewDiffFileStat = typeof ReviewDiffFileStat.Type;
 export const ReviewDiffPreviewSource = Schema.Struct({
   id: TrimmedNonEmptyString,
   kind: ReviewDiffPreviewSourceKind,
+  branchMode: Schema.optionalKey(ReviewBranchDiffMode),
   title: TrimmedNonEmptyString,
   commitSubject: Schema.optionalKey(TrimmedNonEmptyString),
   baseRef: Schema.NullOr(GitRefName),
@@ -96,6 +102,7 @@ export type ReviewDiffPreviewSource = typeof ReviewDiffPreviewSource.Type;
 export const ReviewDiffFileContentsInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   sourceKind: ReviewDiffPreviewSourceKind,
+  branchMode: Schema.optionalKey(ReviewBranchDiffMode),
   changeType: ReviewDiffChangeType,
   baseRef: Schema.NullOr(GitRefName),
   headRef: Schema.NullOr(GitRefName),

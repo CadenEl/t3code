@@ -26,7 +26,8 @@ vi.mock("~/state/session", async (importOriginal) => ({
   useEnvironmentScope: () => true,
 }));
 
-vi.mock("~/state/query", () => ({
+vi.mock("~/state/query", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   useEnvironmentQuery: () => ({
     data: {
       ...commit.status,

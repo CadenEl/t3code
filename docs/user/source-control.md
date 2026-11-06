@@ -29,8 +29,9 @@ Install Git and authenticate on the machine running your T3 Code server (for rem
 
 ## Review turn changes
 
-A turn's diff shows only that turn's own edits, commits, and conflict fixes—excluding unrelated files brought in by a pull, merge, or rebase. Use the branch comparison to view everything changed against your base branch.
+A turn's diff shows only that turn's own edits, commits, and conflict fixes—excluding unrelated files brought in by a pull, merge, or rebase. Use the branch comparison to view everything changed against your base branch. By default it includes committed changes plus local staged, unstaged, and untracked work.
 
+- **Changes comparison** (web/desktop): Set **Settings → Diffs & pull requests → Changes comparison** to **Current PR or committed branch** to keep local work out of **Changes**. It then shows the checked-out branch's open pull request, or committed changes against your base branch when there is none. Local work appears under **Uncommitted**.
 - **Commits view** (web/desktop): Switch the Diff pane source picker to **Commits** to inspect the latest 100 local commits one by one.
 - **Commit links**: Links to local commits open in the Diff pane (follows **Settings → Diffs → Open pull requests in T3 Code**; `Cmd/Ctrl+Click` opens in browser).
 - **Multi-repo projects**: Use the repository picker in the Diff pane and expand per-repo rows in thread details. See [Projects with several repositories](./multi-repo-projects.md).
